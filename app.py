@@ -613,4 +613,170 @@ with tab2:
             vrijeme_zadnje = hist_t.index[-1].strftime("%d.%m.%Y. %H:%M")
 
             uvjet_rsi = pd.notna(zadnja["RSI"]) and zadnja["RSI"] < 35
-            uv
+            uvjet_bb = pd.notna(zadnja["BB_LOW"]) and zadnja["Close"] <= zadnja["BB_LOW"] * 1.015
+            uvjet_mfi = pd.notna(zadnja["MFI"]) and zadnja["MFI"] < 25
+            uvjet_macd = pd.notna(zadnja["MACD_HIST"]) and pd.notna(predzadnja["MACD_HIST"]) and (zadnja["MACD_HIST"] > predzadnja["MACD_HIST"])
+
+            bodovi_danas = sum([uvjet_rsi, uvjet_bb, uvjet_mfi, uvjet_macd])
+
+            zadnji_signal_tekst = "Nije bilo jakog signala u prikazanom periodu."
+            for idx_back in range(len(hist_t) - 2, 25, -1):
+                r_b = hist_t.iloc[idx_back]
+                r_prev = hist_t.iloc[idx_back - 1]
+                b_b = sum([
+                    pd.notna(r_b["RSI"]) and r_b["RSI"] < 35,
+                    pd.notna(r_b["BB_LOW"]) and r_b["Close"] <= r_b["BB_LOW"] * 1.015,
+                    pd.notna(r_b["MFI"]) and r_b["MFI"] < 25,
+                    pd.notna(r_b["MACD_HIST"]) and pd.notna(r_prev["MACD_HIST"]) and (r_b["MACD_HIST"] > r_prev["MACD_HIST"])
+                ])
+                if b_b >= 3:
+                    prije_svijeca = (len(hist_t) - 1) - idx_back
+                    datum_b = hist_t.index[idx_back].strftime("%d.%m.%Y. %H:%M")
+                    zadnji_signal_tekst = f"Zadnji jak signal bio je prije **{prije_svijeca} svijeća** ({datum_b})."
+                    break
+
+            st.subheader(f"🚦 Semafor za SADA ({odabrani_teh} | {tf_izbor} | Zadnja svijeća: {vrijeme_zadnje})")
+            if bodovi_danas >= 3:
+                st.success(f"🟢 **AKTIVAN SIGNAL ZA KUPNJU SADA! ({bodovi_danas}/4 uvjeta ispunjena)** — Dionica je trenutno preprodana i pokazuje znakove preokreta.")
+            elif bodovi_danas == 2:
+                st.warning(f"🟡 **PRIPREMA / PRATITI ({bodovi_danas}/4 uvjeta)** — Blizu je zone kupnje, ali još nema potpune potvrde. {zadnji_signal_tekst}")
+            else:
+                st.info(f"⚪ **NEMA SIGNALA SADA ({bodovi_danas}/4 uvjeta)** — Nemoj žuriti s ulazom. {zadnji_signal_tekst}")
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("1. RSI (< 35)", f"{zadnja['RSI']:.1f}" if pd.notna(zadnja["RSI"]) else "N/A", delta="✅ Preprodano" if uvjet_rsi else "❌ Nije", delta_color="normal" if uvjet_rsi else "off")
+            k2.metric("2. Bollinger dno", f"{zadnja['Close']:.2f} / {zadnja['BB_LOW']:.2f}" if pd.notna(zadnja["BB_LOW"]) else "N/A", delta="✅ Na dnu kanala" if uvjet_bb else "❌ Unutar kanala", delta_color="normal" if uvjet_bb else "off")
+            k3.metric("3. MFI Volumen (< 25)", f"{zadnja['MFI']:.1f}" if pd.notna(zadnja["MFI"]) else "N/A", delta="✅ Panika / Ulaz" if uvjet_mfi else "❌ Neutralno", delta_color="normal" if uvjet_mfi else "off")
+            k4.metric("4. MACD Zamah", f"{zadnja['MACD_HIST']:+.3f}" if pd.notna(zadnja["MACD_HIST"]) else "N/A", delta="✅ Pad slabi / Okreće" if uvjet_macd else "❌ Još pada", delta_color="normal" if uvjet_macd else "off")
+
+            prikaz_df = hist_t.tail(120)
+            fig_t = make_subplots(
+                rows=4, cols=1, shared_xaxes=True,
+                vertical_spacing=0.03,
+                row_heights=[0.48, 0.14, 0.19, 0.19],
+                subplot_titles=(f"{odabrani_teh} ({tf_izbor}) — Candlestick & Bollinger Bands", "Volumen", "RSI (ljubičasto) & MFI (plavo)", "MACD Histogram")
+            )
+
+            fig_t.add_trace(go.Candlestick(
+                x=prikaz_df.index, open=prikaz_df["Open"], high=prikaz_df["High"],
+                low=prikaz_df["Low"], close=prikaz_df["Close"], name="Cijena"
+            ), row=1, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["BB_UP"], name="Bollinger Gornja", line=dict(color="rgba(100,149,237,0.5)", width=1)), row=1, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["BB_LOW"], name="Bollinger Donja", line=dict(color="rgba(100,149,237,0.8)", width=1.5), fill="tonexty", fillcolor="rgba(100,149,237,0.08)"), row=1, col=1)
+
+            vol_boje = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(prikaz_df["Close"], prikaz_df["Open"])]
+            fig_t.add_trace(go.Bar(x=prikaz_df.index, y=prikaz_df["Volume"], name="Volumen", marker_color=vol_boje), row=2, col=1)
+
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["RSI"], name="RSI (14)", line=dict(color="purple", width=1.6)), row=3, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["MFI"], name="MFI (14)", line=dict(color="#00acc1", width=1.4, dash="dot")), row=3, col=1)
+            fig_t.add_hline(y=30, line_dash="dash", line_color="green", row=3, col=1)
+            fig_t.add_hline(y=70, line_dash="dash", line_color="red", row=3, col=1)
+
+            macd_boje = ["#26a69a" if v >= 0 else "#ef5350" for v in prikaz_df["MACD_HIST"].fillna(0)]
+            fig_t.add_trace(go.Bar(x=prikaz_df.index, y=prikaz_df["MACD_HIST"], name="MACD Hist", marker_color=macd_boje), row=4, col=1)
+
+            fig_t.update_layout(height=850, xaxis_rangeslider_visible=False, showlegend=True)
+            st.plotly_chart(fig_t, use_container_width=True)
+        else:
+            st.warning("Nedovoljno svijeća za odabrani vremenski period (pokušaj s 1h ili 1d).")
+
+# --- TAB 3: LABORATORIJ STRATEGIJA ---
+with tab3:
+    st.subheader("🧪 Laboratorij Strategija — Koji signal stvarno radi na tvojim dionicama?")
+    st.write(f"Ovaj alat prolazi kroz zadnjih **5 godina** za svih **{len(st.session_state.tickers)} dionica** iz tvog Google Sheetsa i uspoređuje uspješnost 5 različitih strategija kupnje nakon 30 i 90 dana.")
+
+    if st.button("🚀 Pokreni 5-godišnji test na svim mojim dionicama"):
+        with st.spinner("Testiram svih 5 strategija na tvojoj bazi (traje oko 10–15 sekundi)..."):
+            df_lab = pokreni_laboratorij(tuple(st.session_state.tickers))
+
+        if not df_lab.empty:
+            df_lab = df_lab.sort_values(by="Prosj. prinos 90d (%)", ascending=False, na_position="last")
+            pobjednik = df_lab.iloc[0]
+            if pd.notna(pobjednik["Prosj. prinos 90d (%)"]):
+                st.success(f"🏆 **POBJEDNIČKA METODA (90 dana):** {pobjednik['Strategija']} — Uspješnost **{pobjednik['Uspješnost 90d (%)']}%** uz prosječan prinos **{pobjednik['Prosj. prinos 90d (%)']:+.1f}%** (na {pobjednik['Broj signala (5 god.)']} signala).")
+
+            st.dataframe(df_lab, use_container_width=True, hide_index=True)
+
+            fig_lab = go.Figure()
+            fig_lab.add_trace(go.Bar(x=df_lab["Strategija"], y=df_lab["Prosj. prinos 30d (%)"], name="Prosj. prinos 30d (%)", marker_color="#4b8bff"))
+            fig_lab.add_trace(go.Bar(x=df_lab["Strategija"], y=df_lab["Prosj. prinos 90d (%)"], name="Prosj. prinos 90d (%)", marker_color="#00c853"))
+            fig_lab.update_layout(title="Usporedba prosječnog prinosa po strategiji (%)", barmode="group", height=400)
+            st.plotly_chart(fig_lab, use_container_width=True)
+
+# --- TAB 4: KRONOLOGIJA (10+ GODINA) ---
+with tab4:
+    odabrani = st.selectbox("Odaberi dionicu za kronološki pregled:", st.session_state.tickers, key="kron_select")
+    if odabrani:
+        t = yf.Ticker(odabrani)
+        sec_df = dohvati_sec_10g(odabrani)
+        hist = t.history(period="10y")
+
+        if sec_df is not None and not sec_df.empty:
+            st.success(f"🏛️ Prikazani su službeni **SEC EDGAR** godišnji izvještaji ({len(sec_df)} godina povijesti).")
+            godine = sec_df["Godina"].astype(str).tolist()
+            prihodi = sec_df["Prihodi (Mrd)"].fillna(0).tolist()
+            dobit = sec_df["Neto Dobit (Mrd)"].fillna(0).tolist()
+            fcf_list = sec_df["FCF (Mrd)"].fillna(0).tolist()
+            df_za_kor = sec_df.copy()
+        else:
+            st.info("ℹ️ Za ovu (ne-američku) dionicu prikazuju se podaci s Yahoo Financea (4–5 godina).")
+            fin, cf = t.financials, t.cashflow
+            if not fin.empty:
+                godine_int = [col.year for col in fin.columns][::-1]
+                godine = [str(g) for g in godine_int]
+                prihodi = (fin.loc["Total Revenue"].values[::-1] / 1e9) if "Total Revenue" in fin.index else [0]*len(godine)
+                dobit = (fin.loc["Net Income"].values[::-1] / 1e9) if "Net Income" in fin.index else [0]*len(godine)
+                fcf_list = (cf.loc["Free Cash Flow"].values[::-1] / 1e9) if (not cf.empty and "Free Cash Flow" in cf.index) else [0]*len(godine)
+                df_za_kor = pd.DataFrame({"Godina": godine_int, "Prihodi (Mrd)": prihodi, "Neto Dobit (Mrd)": dobit})
+            else:
+                godine, prihodi, dobit, fcf_list, df_za_kor = [], [], [], [], pd.DataFrame()
+
+        if godine:
+            fig = go.Figure()
+            fig.add_trace(go.Bar(x=godine, y=prihodi, name="Prihodi (Mrd)", marker_color="#1f77b4"))
+            fig.add_trace(go.Bar(x=godine, y=dobit, name="Neto Dobit (Mrd)", marker_color="#2ca02c"))
+            fig.add_trace(go.Bar(x=godine, y=fcf_list, name="FCF (Mrd)", marker_color="#ff7f0e"))
+            fig.update_layout(title=f"{odabrani} — Kretanje poslovanja po godinama (u milijardama)", barmode="group", height=400)
+            st.plotly_chart(fig, use_container_width=True)
+
+            if not hist.empty and not df_za_kor.empty:
+                hist_god = hist["Close"].resample("YE").last()
+                df_za_kor["Cijena"] = df_za_kor["Godina"].map({d.year: val for d, val in hist_god.items()})
+                valid = df_za_kor.dropna(subset=["Prihodi (Mrd)", "Cijena"])
+                if len(valid) >= 3:
+                    kor = valid["Prihodi (Mrd)"].corr(valid["Cijena"])
+                    rast_p = ((valid["Prihodi (Mrd)"].iloc[-1] / valid["Prihodi (Mrd)"].iloc[0]) - 1) * 100 if valid["Prihodi (Mrd)"].iloc[0] > 0 else 0
+                    rast_c = ((valid["Cijena"].iloc[-1] / valid["Cijena"].iloc[0]) - 1) * 100 if valid["Cijena"].iloc[0] > 0 else 0
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Korelacija Prihoda i Cijene", f"{kor:.2f}")
+                    c2.metric("Promjena Prihoda", f"{rast_p:+.1f}%")
+                    c3.metric("Promjena Cijene", f"{rast_c:+.1f}%")
+
+            if not hist.empty:
+                fig_price = go.Figure()
+                fig_price.add_trace(go.Scatter(x=hist.index, y=hist["Close"], mode="lines", name="Cijena", line=dict(color="#9467bd", width=2)))
+                fig_price.update_layout(title=f"{odabrani} — Kretanje cijene (10 godina)", height=350)
+                st.plotly_chart(fig_price, use_container_width=True)
+
+# --- TAB 5: USPOREDBA S 5 KONKURENATA ---
+with tab5:
+    odabrani_peer = st.selectbox("Odaberi firmu za usporedbu s konkurencijom:", st.session_state.tickers, key="peer_select")
+    konkurenti = DEFAULT_PEERS.get(odabrani_peer, [])
+    custom_peers = st.text_input("Konkurenti (odvojeni zarezom):", value=", ".join(konkurenti))
+
+    if st.button("⚔️ Usporedi sa sektorom"):
+        lista_za_usporedbu = [odabrani_peer] + [x.strip().upper() for x in custom_peers.split(",") if x.strip()]
+        podaci_peer = [dohvati_podatke(s, discount_rate, terminal_mult, mos_target) for s in lista_za_usporedbu]
+        df_peer = pd.DataFrame(podaci_peer)
+
+        kol_peer = [c for c in ["Ticker", "Naziv", "Podaci", "Cijena", "Market Cap (Mrd)", "P/E", "P/FCF", "ROIC (%)", "F-Score (0-9)", "Z-Score", "Op. marža (%)"] if c in df_peer.columns]
+        st.dataframe(df_peer[kol_peer], use_container_width=True, hide_index=True)
+
+        if "Op. marža (%)" in df_peer.columns:
+            fig_comp = go.Figure(go.Bar(
+                x=df_peer["Ticker"],
+                y=df_peer["Op. marža (%)"],
+                marker_color=["#ff4b4b" if x == odabrani_peer else "#4b8bff" for x in df_peer["Ticker"]]
+            ))
+            fig_comp.update_layout(title="Usporedba profitabilnosti (Operativna marža %)", height=350)
+            st.plotly_chart(fig_comp, use_container_width=True)
