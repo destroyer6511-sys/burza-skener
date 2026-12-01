@@ -6,7 +6,7 @@ import requests
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-st.set_page_config(page_title="Moj Burzovni Skener v4.0", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Moj Burzovni Skener v4.1", page_icon="📈", layout="wide")
 
 GOOGLE_SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vSjoPeOybQhBkVKtTdntLr6l5gihwf6bkHRA1CPXWNIvm6Q81UpAQ1T41PK4VIY4M7sZI1ptUXvXgoE/pub?gid=0&single=true&output=csv"
 
@@ -87,7 +87,7 @@ with st.sidebar:
         st.session_state.zadnja_poruka = f"🗑️ Sakriven: {ukloni}"
         st.rerun()
 
-# --- POMOĆNE FUNKCIJE ---
+# --- POMOĆNE FUNKCIJE & TEHNIČKI INDIKATORI ---
 @st.cache_data(ttl=86400)
 def dohvati_tecaj(iz_valute, u_valutu):
     if not iz_valute or not u_valutu or iz_valute == u_valutu:
@@ -138,6 +138,44 @@ def izracunaj_rsi(series, period=14):
     rs = avg_gain / avg_loss.replace(0, np.nan)
     return 100 - (100 / (1 + rs))
 
+def izracunaj_mfi(df, period=14):
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3
+    mf = tp * df["Volume"]
+    pos_mf = mf.where(tp > tp.shift(1), 0.0)
+    neg_mf = mf.where(tp < tp.shift(1), 0.0)
+    pos_sum = pos_mf.rolling(period).sum()
+    neg_sum = neg_mf.rolling(period).sum().replace(0, np.nan)
+    mfr = pos_sum / neg_sum
+    return 100 - (100 / (1 + mfr))
+
+def izracunaj_macd(series):
+    ema12 = series.ewm(span=12, adjust=False).mean()
+    ema26 = series.ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    signal = macd.ewm(span=9, adjust=False).mean()
+    hist = macd - signal
+    return macd, signal, hist
+
+def dohvati_svijece(symbol, tf):
+    t = yf.Ticker(symbol)
+    if tf == "5m":
+        df = t.history(period="5d", interval="5m")
+    elif tf == "30m":
+        df = t.history(period="1mo", interval="30m")
+    elif tf == "1h":
+        df = t.history(period="3mo", interval="1h")
+    elif tf in ["6h", "12h"]:
+        df_1h = t.history(period="6mo", interval="1h")
+        if df_1h.empty:
+            return df_1h
+        pravilo = "6h" if tf == "6h" else "12h"
+        df = df_1h.resample(pravilo).agg({
+            "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+        }).dropna()
+    else:  # 1d
+        df = t.history(period="2y", interval="1d")
+    return df
+
 def izracunaj_altman_z(bs, fin, mcap_konv):
     try:
         ta = uzmi_stavku(bs, ["Total Assets"])
@@ -166,7 +204,6 @@ def izracunaj_piotroski_f(bs, fin, cf):
         if bs.empty or fin.empty or cf.empty or len(bs.columns) < 2 or len(fin.columns) < 2 or len(cf.columns) < 2:
             return None
         score, provjereno = 0, 0
-
         ni0, ni1 = uzmi_stavku(fin, ["Net Income"], 0), uzmi_stavku(fin, ["Net Income"], 1)
         ta0, ta1 = uzmi_stavku(bs, ["Total Assets"], 0), uzmi_stavku(bs, ["Total Assets"], 1)
         ocf0 = uzmi_stavku(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"], 0)
@@ -218,7 +255,7 @@ def izracunaj_piotroski_f(bs, fin, cf):
 # --- SEC EDGAR 10+ GODINA ---
 @st.cache_data(ttl=86400)
 def dohvati_sec_cik_mapu():
-    headers = {"User-Agent": "BurzaSkenerApp/4.0 (osobni.skener@gmail.com)"}
+    headers = {"User-Agent": "BurzaSkenerApp/4.1 (osobni.skener@gmail.com)"}
     try:
         r = requests.get("https://www.sec.gov/files/company_tickers.json", headers=headers, timeout=10)
         if r.status_code == 200:
@@ -234,7 +271,7 @@ def dohvati_sec_10g(symbol):
     cik = cik_mapa.get(symbol.upper())
     if not cik:
         return None
-    headers = {"User-Agent": "BurzaSkenerApp/4.0 (osobni.skener@gmail.com)"}
+    headers = {"User-Agent": "BurzaSkenerApp/4.1 (osobni.skener@gmail.com)"}
     url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
     try:
         r = requests.get(url, headers=headers, timeout=12)
@@ -304,35 +341,26 @@ def dohvati_podatke(symbol, r_rate, t_mult, mos_t):
         op_margin = info.get("operatingMargins")
         debt_to_eq = info.get("debtToEquity")
         current_ratio = info.get("currentRatio")
-        roe = info.get("returnOnEquity")
         mcap = info.get("marketCap")
 
         bs, fin, cf = t.balance_sheet, t.financials, t.cashflow
 
-        # --- DOUBLE-CHECK SUSTAV ---
         podaci_ok = True
         razlog_bloka = ""
         status_podataka = "🟡 Djelomično (Yahoo)"
 
-        # 1. Provjera svježine cijene
         if hist_1y.empty or not cijena:
-            podaci_ok = False
-            razlog_bloka = "Nema cijene"
+            podaci_ok, razlog_bloka = False, "Nema cijene"
         else:
             zadnji_datum = hist_1y.index[-1].tz_localize(None)
             if (pd.Timestamp.now() - zadnji_datum).days > 14:
-                podaci_ok = False
-                razlog_bloka = "Zastarjela cijena"
+                podaci_ok, razlog_bloka = False, "Zastarjela cijena"
 
-        # 2. Provjera valute / Market Cap usklađenosti
         if podaci_ok and mcap and cijena and shares:
-            izracun_mcap = cijena * shares
-            odstupanje = abs(mcap - izracun_mcap) / mcap
+            odstupanje = abs(mcap - (cijena * shares)) / mcap
             if odstupanje > 0.35:
-                podaci_ok = False
-                razlog_bloka = "Neusklađen MCap/Valuta"
+                podaci_ok, razlog_bloka = False, "Neusklađen MCap/Valuta"
 
-        # 3. Unakrsna provjera FCF-a (Yahoo vs SEC EDGAR za US dionice)
         fcf_raw = dohvati_prosjecni_fcf(cf, info.get("freeCashflow"))
         fcf_konv = fcf_raw * tecaj if fcf_raw else None
 
@@ -343,11 +371,10 @@ def dohvati_podatke(symbol, r_rate, t_mult, mos_t):
             if len(sec_fcf_serija) > 0:
                 sec_fcf_avg = float(sec_fcf_serija.mean()) * 1e9
                 if not fcf_konv or abs(fcf_konv - sec_fcf_avg) / max(abs(sec_fcf_avg), 1) > 0.25:
-                    fcf_konv = sec_fcf_avg  # SEC ima prednost ako se Yahoo razilazi > 25%
+                    fcf_konv = sec_fcf_avg
 
         p_fcf = round(mcap / fcf_konv, 1) if (mcap and fcf_konv and fcf_konv > 0 and podaci_ok) else None
 
-        # ROIC
         roic = None
         ebit_val = uzmi_stavku(fin, ["EBIT", "Operating Income"])
         eq_val = uzmi_stavku(bs, ["Stockholders Equity", "Common Stock Equity"])
@@ -362,7 +389,6 @@ def dohvati_podatke(symbol, r_rate, t_mult, mos_t):
         z_score = izracunaj_altman_z(bs, fin, mcap_u_fin_valuti) if podaci_ok else None
         f_score = izracunaj_piotroski_f(bs, fin, cf) if podaci_ok else None
 
-        # DCF izračun uz sanity-check granice
         fer_vrijednost, potencijal, ciljana_cijena = None, None, None
         if podaci_ok and fcf_konv and fcf_konv > 0 and shares and shares > 0:
             g = rev_growth if (rev_growth is not None and rev_growth > 0) else 0.05
@@ -376,19 +402,16 @@ def dohvati_podatke(symbol, r_rate, t_mult, mos_t):
             if equity_val > 0:
                 fer_kandidat = equity_val / shares
                 pot_kandidat = ((fer_kandidat - cijena) / cijena) * 100
-                # 4. Sanity Check: blokiraj apsurdne DCF ekstreme
                 if -90 <= pot_kandidat <= 300:
                     fer_vrijednost = fer_kandidat
                     ciljana_cijena = fer_vrijednost * (1 - mos_t)
                     potencijal = pot_kandidat
                 else:
-                    podaci_ok = False
-                    razlog_bloka = "Ekstremna DCF anomalija"
+                    podaci_ok, razlog_bloka = False, "Ekstremna DCF anomalija"
 
         if not podaci_ok:
             status_podataka = f"⛔ Blokirano ({razlog_bloka})"
 
-        # Tehnički pokazatelji
         rsi_val, dist_sma200 = None, None
         if not hist_1y.empty and len(hist_1y) >= 20:
             rsi_series = izracunaj_rsi(hist_1y["Close"], 14)
@@ -443,18 +466,17 @@ def dohvati_podatke(symbol, r_rate, t_mult, mos_t):
             "P/E": round(pe, 1) if pe else None,
             "P/FCF": p_fcf,
             "Op. marža (%)": round(op_margin * 100, 1) if op_margin is not None else None,
-            "Dug/Kap. (%)": round(debt_to_eq, 1) if debt_to_eq is not None else None,
             "Market Cap (Mrd)": round(mcap / 1e9, 1) if mcap else None
         }
     except Exception:
         return {"Ticker": symbol, "Naziv": "Greška pri učitavanju", "Podaci": "⛔ Blokirano", "Signal": "⚠️ Nedostupno"}
 
-st.title("📈 Moj Burzovni Skener v4.0")
-st.caption("Double-Check podataka (SEC+Burza) | DCF, F-Score, Z-Score | Retroaktivni Backtest (1d, 7d, 30d, 90d) & Oznake na grafu.")
+st.title("📈 Moj Burzovni Skener v4.1")
+st.caption("Double-Check podataka | Semafor za DANAS (RSI + Bollinger + MFI + MACD) | 5m do 1d svijeće & Backtest.")
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "📊 Glavni Skener",
-    "🕯️ Tehnička & Backtest",
+    "🚦 Semafor za DANAS & Graf",
     "📅 Kronologija (10+ god.)",
     "⚔️ Usporedba s 5 Konkurenata"
 ])
@@ -485,134 +507,140 @@ with tab1:
         ] if c in df.columns]
 
         st.dataframe(df[prikaz_kolone], use_container_width=True, hide_index=True)
-        st.info("🛡️ **Double-Check zaštita:** Ako podaci nisu usklađeni ili su ekstremni, sustav automatski blokira DCF i signal (`⛔ Blokirano`) kako ne bi prikazivao krive informacije.")
 
-# --- TAB 2: TEHNIČKA ANALIZA + RETROAKTIVNI BACKTEST + EARNINGS OZNAKE ---
+# --- TAB 2: SEMAFOR ZA DANAS + BOLLINGER + MFI + MACD + BACKTEST ---
 with tab2:
-    c1, c2, c3, c4 = st.columns([1.5, 1, 1.5, 1.5])
+    c1, c2, c3 = st.columns([1.5, 1.2, 1.5])
     with c1:
-        odabrani_teh = st.selectbox("Dionica:", st.session_state.tickers, key="teh_select")
+        odabrani_teh = st.selectbox("Odaberi dionicu:", st.session_state.tickers, key="teh_select")
     with c2:
-        period_opcija = st.selectbox("Povijest grafa:", ["1y", "2y", "5y"], index=2)
+        tf_izbor = st.selectbox("Vremenski period svijeće:", ["5m", "30m", "1h", "6h", "12h", "1d"], index=5)
     with c3:
-        horizont_opcije = {
-            "1 dan (1 trg. dan)": 1,
-            "7 dana (5 trg. dana)": 5,
-            "30 dana (21 trg. dan)": 21,
-            "90 dana (63 trg. dana)": 63
-        }
-        horizont_label = st.selectbox("Testiraj prinos nakon:", list(horizont_opcije.keys()), index=2)
+        horizont_opcije = {"1 dan": 1, "7 dana": 5, "30 dana": 21, "90 dana": 63}
+        horizont_label = st.selectbox("Backtest prinos nakon (za 1d graf):", list(horizont_opcije.keys()), index=2)
         horizont_dani = horizont_opcije[horizont_label]
-    with c4:
-        strategija = st.selectbox("Uzorak (Pattern) na grafu:", [
-            "Preprodani odbijanac (RSI < 32)",
-            "Proboj trenda (Cijena > SMA50 & Vol > 1.5x)"
-        ])
 
     if odabrani_teh:
-        t_obj = yf.Ticker(odabrani_teh)
-        hist_t = t_obj.history(period=period_opcija)
-        if not hist_t.empty and len(hist_t) > 30:
-            hist_t["SMA50"] = hist_t["Close"].rolling(50).mean()
-            hist_t["SMA200"] = hist_t["Close"].rolling(200).mean()
+        hist_t = dohvati_svijece(odabrani_teh, tf_izbor)
+        if not hist_t.empty and len(hist_t) > 35:
+            # Izračun svih indikatora
+            hist_t["BB_MID"] = hist_t["Close"].rolling(20).mean()
+            bb_std = hist_t["Close"].rolling(20).std()
+            hist_t["BB_UP"] = hist_t["BB_MID"] + 2 * bb_std
+            hist_t["BB_LOW"] = hist_t["BB_MID"] - 2 * bb_std
             hist_t["RSI"] = izracunaj_rsi(hist_t["Close"], 14)
-            hist_t["Vol_SMA20"] = hist_t["Volume"].rolling(20).mean()
+            hist_t["MFI"] = izracunaj_mfi(hist_t, 14)
+            hist_t["MACD"], hist_t["MACD_SIG"], hist_t["MACD_HIST"] = izracunaj_macd(hist_t["Close"])
 
-            # --- RETROAKTIVNO TESTIRANJE (BACKTEST) ---
-            signali_datumi, signali_cijene, signali_prinosi, signali_tekst = [], [], [], []
-            zadnji_idx = -20  # Cooldown od 15 trg. dana između signala
+            # --- SEMAFOR ZA ZADNJU SVIJEĆU (DANAS / SADA) ---
+            zadnja = hist_t.iloc[-1]
+            predzadnja = hist_t.iloc[-2]
+            vrijeme_zadnje = hist_t.index[-1].strftime("%d.%m.%Y. %H:%M")
 
-            for i in range(50, len(hist_t) - horizont_dani):
-                if i - zadnji_idx < 15:
-                    continue
-                row = hist_t.iloc[i]
-                prev = hist_t.iloc[i - 1]
-                okidac = False
+            uvjet_rsi = pd.notna(zadnja["RSI"]) and zadnja["RSI"] < 35
+            uvjet_bb = pd.notna(zadnja["BB_LOW"]) and zadnja["Close"] <= zadnja["BB_LOW"] * 1.015
+            uvjet_mfi = pd.notna(zadnja["MFI"]) and zadnja["MFI"] < 25
+            uvjet_macd = pd.notna(zadnja["MACD_HIST"]) and pd.notna(predzadnja["MACD_HIST"]) and (zadnja["MACD_HIST"] > predzadnja["MACD_HIST"])
 
-                if strategija.startswith("Preprodani"):
-                    if pd.notna(row["RSI"]) and row["RSI"] < 32:
-                        okidac = True
-                else:
-                    if pd.notna(row["SMA50"]) and pd.notna(row["Vol_SMA20"]) and row["Vol_SMA20"] > 0:
-                        if prev["Close"] <= prev["SMA50"] and row["Close"] > row["SMA50"] and (row["Volume"] / row["Vol_SMA20"]) >= 1.5:
-                            okidac = True
+            bodovi_danas = sum([uvjet_rsi, uvjet_bb, uvjet_mfi, uvjet_macd])
 
-                if okidac:
-                    zadnji_idx = i
-                    cijena_ulaz = row["Close"]
-                    cijena_izlaz = hist_t.iloc[i + horizont_dani]["Close"]
-                    prinos = ((cijena_izlaz - cijena_ulaz) / cijena_ulaz) * 100
-                    signali_datumi.append(hist_t.index[i])
-                    signali_cijene.append(row["Low"] * 0.97)
-                    signali_prinosi.append(prinos)
-                    signali_tekst.append(f"Datum: {hist_t.index[i].strftime('%Y-%m-%d')}<br>Ulaz: {cijena_ulaz:.2f}<br>RSI: {row['RSI']:.1f}<br>Prinos ({horizont_label}): {prinos:+.1f}%")
+            # Pronađi kada je bio zadnji jak signal (3+ boda)
+            zadnji_signal_tekst = "Nije bilo jakog signala u prikazanom periodu."
+            for idx_back in range(len(hist_t) - 2, 25, -1):
+                r_b = hist_t.iloc[idx_back]
+                r_prev = hist_t.iloc[idx_back - 1]
+                b_b = sum([
+                    pd.notna(r_b["RSI"]) and r_b["RSI"] < 35,
+                    pd.notna(r_b["BB_LOW"]) and r_b["Close"] <= r_b["BB_LOW"] * 1.015,
+                    pd.notna(r_b["MFI"]) and r_b["MFI"] < 25,
+                    pd.notna(r_b["MACD_HIST"]) and pd.notna(r_prev["MACD_HIST"]) and (r_b["MACD_HIST"] > r_prev["MACD_HIST"])
+                ])
+                if b_b >= 3:
+                    prije_svijeca = (len(hist_t) - 1) - idx_back
+                    datum_b = hist_t.index[idx_back].strftime("%d.%m.%Y. %H:%M")
+                    zadnji_signal_tekst = f"Zadnji jak signal bio je prije **{prije_svijeca} svijeća** ({datum_b})."
+                    break
 
-            # Prikaz statistike backtesta
-            st.subheader(f"📊 Rezultati retroaktivnog testa ({period_opcija} | {horizont_label})")
-            if len(signali_prinosi) > 0:
-                win_rate = (sum(1 for p in signali_prinosi if p > 0) / len(signali_prinosi)) * 100
-                avg_ret = float(np.mean(signali_prinosi))
-                best_ret = max(signali_prinosi)
-                worst_ret = min(signali_prinosi)
-
-                b1, b2, b3, b4 = st.columns(4)
-                b1.metric("Broj prošlih signala", f"{len(signali_prinosi)}")
-                b2.metric("Uspješnost (Win Rate)", f"{win_rate:.0f}%")
-                b3.metric(f"Prosječan prinos", f"{avg_ret:+.1f}%")
-                b4.metric("Najbolji / Najgori", f"{best_ret:+.1f}% / {worst_ret:+.1f}%")
+            st.subheader(f"🚦 Semafor za SADA ({odabrani_teh} | {tf_izbor} | Zadnja svijeća: {vrijeme_zadnje})")
+            if bodovi_danas >= 3:
+                st.success(f"🟢 **AKTIVAN SIGNAL ZA KUPNJU SADA! ({bodovi_danas}/4 uvjeta ispunjena)** — Dionica je trenutno preprodana i pokazuje znakove preokreta.")
+            elif bodovi_danas == 2:
+                st.warning(f"🟡 **PRIPREMA / PRATITI ({bodovi_danas}/4 uvjeta)** — Blizu je zone kupnje, ali još nema potpune potvrde. {zadnji_signal_tekst}")
             else:
-                st.info("U odabranom periodu ovaj se uzorak nije pojavio dovoljno puta za statistiku.")
+                st.info(f"⚪ **NEMA SIGNALA SADA ({bodovi_danas}/4 uvjeta)** — Nemoj žuriti s ulazom. {zadnji_signal_tekst}")
 
-            # --- CANDLESTICK GRAF + TROKUTI SIGNALA + EARNINGS ---
+            # 4 jasne kartice s kvačicama
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("1. RSI (< 35)", f"{zadnja['RSI']:.1f}" if pd.notna(zadnja["RSI"]) else "N/A", delta="✅ Preprodano" if uvjet_rsi else "❌ Nije", delta_color="normal" if uvjet_rsi else "off")
+            k2.metric("2. Bollinger dno", f"{zadnja['Close']:.2f} / {zadnja['BB_LOW']:.2f}" if pd.notna(zadnja["BB_LOW"]) else "N/A", delta="✅ Na dnu kanala" if uvjet_bb else "❌ Unutar kanala", delta_color="normal" if uvjet_bb else "off")
+            k3.metric("3. MFI Volumen (< 25)", f"{zadnja['MFI']:.1f}" if pd.notna(zadnja["MFI"]) else "N/A", delta="✅ Panika / Ulaz" if uvjet_mfi else "❌ Neutralno", delta_color="normal" if uvjet_mfi else "off")
+            k4.metric("4. MACD Zamah", f"{zadnja['MACD_HIST']:+.3f}" if pd.notna(zadnja["MACD_HIST"]) else "N/A", delta="✅ Pad slabi / Okreće" if uvjet_macd else "❌ Još pada", delta_color="normal" if uvjet_macd else "off")
+
+            # --- BACKTEST SAMO ZA 1D GRAF ---
+            signali_datumi, signali_cijene, signali_prinosi, signali_tekst = [], [], [], []
+            if tf_izbor == "1d" and len(hist_t) > horizont_dani + 30:
+                zadnji_idx = -20
+                for i in range(25, len(hist_t) - horizont_dani):
+                    if i - zadnji_idx < 12:
+                        continue
+                    r = hist_t.iloc[i]
+                    if pd.notna(r["RSI"]) and r["RSI"] < 35 and pd.notna(r["BB_LOW"]) and r["Close"] <= r["BB_LOW"] * 1.02:
+                        zadnji_idx = i
+                        prinos = ((hist_t.iloc[i + horizont_dani]["Close"] - r["Close"]) / r["Close"]) * 100
+                        signali_datumi.append(hist_t.index[i])
+                        signali_cijene.append(r["Low"] * 0.97)
+                        signali_prinosi.append(prinos)
+                        signali_tekst.append(f"Datum: {hist_t.index[i].strftime('%d.%m.%Y.')}<br>Ulaz: {r['Close']:.2f}<br>Prinos ({horizont_label}): {prinos:+.1f}%")
+
+                if signali_prinosi:
+                    win_rate = (sum(1 for p in signali_prinosi if p > 0) / len(signali_prinosi)) * 100
+                    st.caption(f"📊 **Povijesni test (zadnje 2 god. za {horizont_label}):** {len(signali_prinosi)} signala | Uspješnost: **{win_rate:.0f}%** | Prosječan prinos: **{np.mean(signali_prinosi):+.1f}%**")
+
+            # --- 4-DIJELNI GRAF (ZUMIRAN NA ZADNJIH 120 SVIJEĆA RADI PREGLEDNOSTI) ---
+            prikaz_df = hist_t.tail(120)
             fig_t = make_subplots(
-                rows=3, cols=1, shared_xaxes=True,
-                vertical_spacing=0.04,
-                row_heights=[0.55, 0.20, 0.25],
-                subplot_titles=(f"{odabrani_teh} — Candlestick, SMA 50/200 & Prošli signali (▲)", "Volumen trgovanja", "RSI (14)")
+                rows=4, cols=1, shared_xaxes=True,
+                vertical_spacing=0.03,
+                row_heights=[0.48, 0.14, 0.19, 0.19],
+                subplot_titles=(f"{odabrani_teh} ({tf_izbor}) — Candlestick & Bollinger Bands", "Volumen", "RSI (ljubičasto) & MFI (plavo)", "MACD Histogram")
             )
 
             fig_t.add_trace(go.Candlestick(
-                x=hist_t.index, open=hist_t["Open"], high=hist_t["High"],
-                low=hist_t["Low"], close=hist_t["Close"], name="Cijena"
+                x=prikaz_df.index, open=prikaz_df["Open"], high=prikaz_df["High"],
+                low=prikaz_df["Low"], close=prikaz_df["Close"], name="Cijena"
             ), row=1, col=1)
-            fig_t.add_trace(go.Scatter(x=hist_t.index, y=hist_t["SMA50"], name="SMA 50", line=dict(color="orange", width=1.4)), row=1, col=1)
-            fig_t.add_trace(go.Scatter(x=hist_t.index, y=hist_t["SMA200"], name="SMA 200", line=dict(color="blue", width=1.7)), row=1, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["BB_UP"], name="Bollinger Gornja", line=dict(color="rgba(100,149,237,0.5)", width=1)), row=1, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["BB_LOW"], name="Bollinger Donja", line=dict(color="rgba(100,149,237,0.8)", width=1.5), fill="tonexty", fillcolor="rgba(100,149,237,0.08)"), row=1, col=1)
 
+            # Prikaži samo trokute unutar zadnjih 120 svijeća
             if signali_datumi:
-                boje_trokuta = ["#00c853" if p > 0 else "#d50000" for p in signali_prinosi]
-                fig_t.add_trace(go.Scatter(
-                    x=signali_datumi, y=signali_cijene, mode="markers",
-                    name="Prošli signal (Zeleni=Profit, Crveni=Minus)",
-                    marker=dict(symbol="triangle-up", size=12, color=boje_trokuta, line=dict(width=1, color="black")),
-                    text=signali_tekst, hoverinfo="text"
-                ), row=1, col=1)
+                min_x = prikaz_df.index[0]
+                s_d, s_c, s_p, s_t = [], [], [], []
+                for d, c, p, txt in zip(signali_datumi, signali_cijene, signali_prinosi, signali_tekst):
+                    if d >= min_x:
+                        s_d.append(d); s_c.append(c); s_p.append(p); s_t.append(txt)
+                if s_d:
+                    fig_t.add_trace(go.Scatter(
+                        x=s_d, y=s_c, mode="markers", name="Prošli signal (▲)",
+                        marker=dict(symbol="triangle-up", size=12, color=["#00c853" if p > 0 else "#d50000" for p in s_p], line=dict(width=1, color="black")),
+                        text=s_t, hoverinfo="text"
+                    ), row=1, col=1)
 
-            # Dodavanje datuma kvartalnih izvještaja (Earnings) ako su dostupni
-            try:
-                ed = t_obj.earnings_dates
-                if ed is not None and not ed.empty:
-                    min_d, max_d = hist_t.index[0].tz_localize(None), hist_t.index[-1].tz_localize(None)
-                    for dt_idx, erow in ed.iterrows():
-                        dt_naive = dt_idx.tz_localize(None)
-                        if min_d <= dt_naive <= max_d:
-                            surp = erow.get("Surprise(%)")
-                            boja_e = "rgba(0,180,0,0.35)" if (pd.notna(surp) and surp > 0) else ("rgba(220,0,0,0.35)" if (pd.notna(surp) and surp < 0) else "rgba(150,150,150,0.25)")
-                            fig_t.add_vline(x=dt_idx, line_width=1, line_dash="dot", line_color=boja_e, row=1, col=1)
-            except Exception:
-                pass
+            vol_boje = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(prikaz_df["Close"], prikaz_df["Open"])]
+            fig_t.add_trace(go.Bar(x=prikaz_df.index, y=prikaz_df["Volume"], name="Volumen", marker_color=vol_boje), row=2, col=1)
 
-            vol_boje = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(hist_t["Close"], hist_t["Open"])]
-            fig_t.add_trace(go.Bar(x=hist_t.index, y=hist_t["Volume"], name="Volumen", marker_color=vol_boje), row=2, col=1)
-
-            fig_t.add_trace(go.Scatter(x=hist_t.index, y=hist_t["RSI"], name="RSI (14)", line=dict(color="purple", width=1.5)), row=3, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["RSI"], name="RSI (14)", line=dict(color="purple", width=1.6)), row=3, col=1)
+            fig_t.add_trace(go.Scatter(x=prikaz_df.index, y=prikaz_df["MFI"], name="MFI (14)", line=dict(color="#00acc1", width=1.4, dash="dot")), row=3, col=1)
+            fig_t.add_hline(y=30, line_dash="dash", line_color="green", row=3, col=1)
             fig_t.add_hline(y=70, line_dash="dash", line_color="red", row=3, col=1)
-            fig_t.add_hline(y=32, line_dash="dash", line_color="green", row=3, col=1)
 
-            fig_t.update_layout(height=780, xaxis_rangeslider_visible=False, showlegend=True)
+            macd_boje = ["#26a69a" if v >= 0 else "#ef5350" for v in prikaz_df["MACD_HIST"].fillna(0)]
+            fig_t.add_trace(go.Bar(x=prikaz_df.index, y=prikaz_df["MACD_HIST"], name="MACD Hist", marker_color=macd_boje), row=4, col=1)
+
+            fig_t.update_layout(height=850, xaxis_rangeslider_visible=False, showlegend=True)
             st.plotly_chart(fig_t, use_container_width=True)
-            st.caption("Zeleni trokuti (▲) = signal je donio plus nakon odabranog broja dana | Crveni trokuti (▲) = signal je završio u minusu | Okomite točkaste linije = datumi objave kvartalnih izvještaja.")
         else:
-            st.warning("Nedovoljno podataka za graf.")
+            st.warning("Nedovoljno svijeća za odabrani vremenski period (pokušaj s 1h ili 1d).")
 
 # --- TAB 3: KRONOLOGIJA (10+ GODINA) ---
 with tab3:
